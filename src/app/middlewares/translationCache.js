@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import db from '../db/models/index.js';
 import redisConnection from '../util/redisConnection.js';
+import { cacheLookupsTotal, dbErrorsTotal } from '../observability/selfMetrics.js';
 
 const normalizeTextForCache = (text) => Buffer.from(
   text.replace(/[^A-Za-z0-9\s?!.,;:()]/g, '').toLowerCase(),
@@ -9,11 +10,17 @@ const normalizeTextForCache = (text) => Buffer.from(
 const buildTextHash = (text) => crypto.createHash('md5').update(normalizeTextForCache(text)).digest('hex');
 
 const getCachedTranslation = async (text) => {
-  const redisClient = await redisConnection();
-  const textHash = buildTextHash(text);
-  const cachedTranslation = await redisClient.get(textHash);
+  try {
+    const redisClient = await redisConnection();
+    const textHash = buildTextHash(text);
+    const cachedTranslation = await redisClient.get(textHash);
 
-  return { cachedTranslation, textHash };
+    cacheLookupsTotal.inc({ result: cachedTranslation === null ? 'miss' : 'hit' });
+    return { cachedTranslation, textHash };
+  } catch (error) {
+    cacheLookupsTotal.inc({ result: 'error' });
+    throw error;
+  }
 };
 
 const translationCache = async function getTranslationCache(req, res, next) {
@@ -36,6 +43,7 @@ const translationCache = async function getTranslationCache(req, res, next) {
       try {
         await countCachedTranslation(text, translation, requester);
       } catch (error) {
+        dbErrorsTotal.inc({ operation: 'save_translation' });
         log.error({ err: error }, 'Falha ao registrar tradução vinda do cache');
       }
     }

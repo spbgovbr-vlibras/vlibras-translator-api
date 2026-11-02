@@ -7,6 +7,7 @@ import {
   TRANSLATION_TIMEOUT,
 } from '../../config/timeout.js';
 import queueConnection from '../util/queueConnection.js';
+import { queueConsumers, startRpcTimer } from '../observability/selfMetrics.js';
 
 const closeSafely = async (resource) => {
   if (!resource) {
@@ -22,6 +23,7 @@ const closeSafely = async (resource) => {
 
 const assertQueueHasConsumers = async (channel, queueName) => {
   const { consumerCount } = await channel.assertQueue(queueName, { durable: false });
+  queueConsumers.set({ queue: queueName }, consumerCount);
 
   if (consumerCount === 0) {
     throw createError(500, TRANSLATOR_ERROR.unavailable);
@@ -45,8 +47,16 @@ const requestQueueReply = async ({
   timeoutMs = TRANSLATION_TIMEOUT,
   expiration = TRANSLATION_PAYLOAD_TTL,
 }) => {
-  const connection = await queueConnection();
-  const channel = await connection.createChannel();
+  const endRpc = startRpcTimer(queueName);
+  let connection;
+  let channel;
+  try {
+    connection = await queueConnection();
+    channel = await connection.createChannel();
+  } catch (error) {
+    endRpc('connection_error');
+    throw error;
+  }
   let consumerTag;
 
   try {
@@ -69,6 +79,7 @@ const requestQueueReply = async ({
       const rejectOnce = finish(reject);
 
       const timeoutHandle = setTimeout(() => {
+        endRpc('timeout');
         rejectOnce(createError(408, TRANSLATOR_ERROR.timeout));
       }, timeoutMs);
 
@@ -80,8 +91,11 @@ const requestQueueReply = async ({
           }
 
           try {
-            resolveOnce(parseMessageContent(message));
+            const content = parseMessageContent(message);
+            endRpc('success');
+            resolveOnce(content);
           } catch (error) {
+            endRpc('worker_error');
             rejectOnce(error);
           }
         },
@@ -105,6 +119,10 @@ const requestQueueReply = async ({
     });
 
     return response;
+  } catch (error) {
+    // Resultados já registrados (timeout, worker_error) não são sobrescritos.
+    endRpc(error.message === TRANSLATOR_ERROR.unavailable ? 'no_consumer' : 'error');
+    throw error;
   } finally {
     if (consumerTag) {
       try {

@@ -17,6 +17,7 @@ import { requestQueueReply } from './amqpRpc.js';
 import { glossRefinementService } from './glossRefinement.js';
 import phraseBreaker from '../util/phraseBreaker.js';
 import sentimentAnalyzer from '../util/sentimentAnalyzer.js';
+import { dbErrorsTotal, queueConsumers, startRpcTimer } from '../observability/selfMetrics.js';
 
 /**
  * Asynchronous stores the statistics of the traslator at the DB.
@@ -50,6 +51,7 @@ const storeStats = async function storeStatsController(req) {
       }
     });
   } catch (error) {
+    dbErrorsTotal.inc({ operation: 'store_stats' });
     req.log.error({ err: error, component: 'db' }, 'Falha ao registrar estatísticas da tradução');
   }
 };
@@ -64,6 +66,7 @@ const textTranslatorHealth = async function textTranslatorController(req, res, n
       env.TRANSLATOR_QUEUE,
       { durable: false },
     );
+    queueConsumers.set({ queue: env.TRANSLATOR_QUEUE }, consumerCount);
 
     if (consumerCount === 0) {
       try {
@@ -131,22 +134,32 @@ const textTranslatorHealth = async function textTranslatorController(req, res, n
 const textTranslator = async function textTranslatorController(req, res, next) {
   const { uid } = req;
   const log = req.log.child({ component: 'translator' });
+  let endRpc;
   try {
     const { min, max } = VALIDATION_VALUES.textLength;
     if (req.body.text && (req.body.text.length < min || req.body.text.length > max)) {
       return next(createError(400, `Invalid input text. It must be between ${min} and ${max} characters.`));
     }
 
-    const AMQPConnection = await queueConnection();
-    const AMQPChannel = await AMQPConnection.createChannel();
+    endRpc = startRpcTimer(env.TRANSLATOR_QUEUE);
+    let AMQPChannel;
+    try {
+      const AMQPConnection = await queueConnection();
+      AMQPChannel = await AMQPConnection.createChannel();
+    } catch (error) {
+      endRpc('connection_error');
+      throw error;
+    }
 
     const { consumerCount } = await AMQPChannel.assertQueue(
       env.TRANSLATOR_QUEUE,
       { durable: false },
     );
+    queueConsumers.set({ queue: env.TRANSLATOR_QUEUE }, consumerCount);
     log.debug({ queue: env.TRANSLATOR_QUEUE, consumerCount }, 'Fila verificada');
 
     if (consumerCount === 0) {
+      endRpc('no_consumer');
       log.warn({ queue: env.TRANSLATOR_QUEUE }, 'Nenhum consumidor disponível na fila');
       try {
         await AMQPChannel.close();
@@ -176,6 +189,7 @@ const textTranslator = async function textTranslatorController(req, res, next) {
         try {
           const { correlationId } = message.properties;
           if (correlationId !== uid) {
+            endRpc('wrong_correlation');
             log.error({ correlationId }, 'correlationId inválido na resposta da fila');
             if (!res.headersSent) return next(createError(500, TRANSLATOR_ERROR.wrongResponse));
             return;
@@ -184,11 +198,13 @@ const textTranslator = async function textTranslatorController(req, res, next) {
           const content = JSON.parse(message.content.toString());
 
           if (content.error !== undefined) {
+            endRpc('worker_error');
             log.error({ workerError: content.error }, 'Erro retornado pelo worker');
             if (!res.headersSent) return next(createError(500, content.error));
             return;
           }
 
+          endRpc('success');
           if (!res.headersSent) {
             res.status(200).send(content.translation);
           }
@@ -207,8 +223,15 @@ const textTranslator = async function textTranslatorController(req, res, next) {
             }
           }
           translation.set({ translation: content.translation });
-          await translation.save();
+          try {
+            await translation.save();
+          } catch (dbErr) {
+            dbErrorsTotal.inc({ operation: 'save_translation' });
+            throw dbErr;
+          }
         } catch (err) {
+          // Resposta que nem chegou a ser interpretada (ex.: JSON inválido do worker).
+          endRpc('worker_error');
           log.error({ err }, 'Erro ao processar a resposta da fila');
         }
       },
@@ -217,6 +240,7 @@ const textTranslator = async function textTranslatorController(req, res, next) {
 
     setTimeout(() => {
       if (!res.headersSent) {
+        endRpc('timeout');
         log.error({ timeoutMs: TRANSLATION_TIMEOUT }, 'Timeout aguardando resposta da fila');
         try {
           AMQPChannel.close();
@@ -241,6 +265,7 @@ const textTranslator = async function textTranslatorController(req, res, next) {
     );
     await translation.save();
   } catch (error) {
+    endRpc?.('error');
     log.error({ err: error }, 'Erro fatal na tradução');
     if (!res.headersSent) {
       return next(createError(500, TRANSLATOR_ERROR.translationError));
@@ -295,18 +320,26 @@ const refinedTextTranslator = async function refinedTextTranslatorController(req
 
 const sentimentTranslator = async function sentimentTranslatorController(req, res, next) {
   const uid = uuid();
+  const endRpc = startRpcTimer(env.TRANSLATOR_QUEUE);
   let AMQPChannel;
 
   try {
-    const AMQPConnection = await queueConnection();
-    AMQPChannel = await AMQPConnection.createChannel();
+    try {
+      const AMQPConnection = await queueConnection();
+      AMQPChannel = await AMQPConnection.createChannel();
+    } catch (error) {
+      endRpc('connection_error');
+      throw error;
+    }
 
     const { consumerCount } = await AMQPChannel.assertQueue(
       env.TRANSLATOR_QUEUE,
       { durable: false },
     );
+    queueConsumers.set({ queue: env.TRANSLATOR_QUEUE }, consumerCount);
 
     if (consumerCount === 0) {
+      endRpc('no_consumer');
       throw createError(500, TRANSLATOR_ERROR.unavailable);
     }
 
@@ -334,9 +367,12 @@ const sentimentTranslator = async function sentimentTranslatorController(req, re
             const content = JSON.parse(message.content.toString());
 
             if (content.error !== undefined) {
+              endRpc('worker_error');
               return reject(createError(500, content.error));
             }
 
+            // Medido aqui, antes da análise de sentimento, para registrar só o tempo do worker.
+            endRpc('success');
             const translatedText = content.translation || '';
 
             let sentimentAnalysisResult;
@@ -364,6 +400,7 @@ const sentimentTranslator = async function sentimentTranslatorController(req, re
 
             resolve(responsePayload);
           } catch (error) {
+            endRpc('worker_error');
             reject(createError(500, error.message || TRANSLATOR_ERROR.translationError));
           }
         },
@@ -371,6 +408,7 @@ const sentimentTranslator = async function sentimentTranslatorController(req, re
       );
 
       setTimeout(() => {
+        endRpc('timeout');
         reject(createError(408, TRANSLATOR_ERROR.timeout));
       }, TRANSLATION_TIMEOUT);
     });
@@ -417,9 +455,11 @@ const sentimentTranslator = async function sentimentTranslatorController(req, re
         await translation.save();
       }
     } catch (error) {
+      dbErrorsTotal.inc({ operation: 'save_translation' });
       req.log.error({ err: error, component: 'db' }, 'Erro ao atualizar tradução no banco');
     }
   } catch (error) {
+    endRpc('error');
     if (!res.headersSent) {
       return next(error);
     }

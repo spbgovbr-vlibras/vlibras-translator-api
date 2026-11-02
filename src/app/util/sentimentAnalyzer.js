@@ -1,5 +1,6 @@
 import env from "../../config/environments/environment.js";
 import sentimentPhraseBreaker from "./sentimentPhraseBreaker.js";
+import { observeSentimentRequest } from "../observability/selfMetrics.js";
 
 function safeParseJSON(text) {
   if (!text || typeof text !== "string") return {};
@@ -53,6 +54,7 @@ export default async function sentimentAnalyzer(originalText, translatedText = "
   `;
 
   async function analyzeWithDeepSeek(textToAnalyze) {
+    const start = process.hrtime.bigint();
     try {
       const safeText = JSON.stringify(String(textToAnalyze || "").normalize("NFC"));
 
@@ -76,6 +78,7 @@ export default async function sentimentAnalyzer(originalText, translatedText = "
       });
 
       const respText = await resp.text();
+      observeSentimentRequest(start, resp.ok ? "success" : "http_error");
 
       if (!resp.ok) {
         return "neutral";
@@ -98,6 +101,8 @@ export default async function sentimentAnalyzer(originalText, translatedText = "
       return emotionEN;
 
     } catch {
+      // Falha de rede/timeout antes de existir resposta HTTP.
+      observeSentimentRequest(start, "network_error");
       return "neutral";
     }
   }

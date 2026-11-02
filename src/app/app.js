@@ -18,6 +18,8 @@ import createApiKeyAuthMiddleware from './middlewares/apiKeyAuth.js';
 import { createCorsOptions, parseAllowedOrigins } from './middlewares/corsOptions.js';
 import { createRateLimitMiddleware } from './middlewares/rateLimit.js';
 import logger from './util/logger.js';
+import httpMetricsMiddleware from './observability/httpMetricsMiddleware.js';
+import observabilityMetrics from './observability/observabilityMetrics.js';
 
 const app = express();
 const appAllowedOrigins = parseAllowedOrigins(env.CORS_ALLOWED_ORIGINS);
@@ -62,6 +64,8 @@ app.use(pinoHttp({
     return 'info';
   },
 }));
+// Antes do rate limit e do cache, que podem responder sem chegar à rota.
+app.use(httpMetricsMiddleware);
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 app.use(cookieParser());
@@ -84,6 +88,8 @@ app.use('/translate', translateRateLimit);
 app.use('/translatesentiment', translateRateLimit);
 app.use('/refine', translateRateLimit);
 app.use('/', translatorRoute);
+// Métricas próprias (Prometheus/OpenMetrics). O /metrics em JSON continua inalterado.
+app.get('/metrics/observability', apiKeyAuth, observabilityMetrics);
 app.use(
   '/',
   apiKeyAuth,
