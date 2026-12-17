@@ -1,6 +1,6 @@
 FROM public.ecr.aws/docker/library/node:24-alpine3.22 AS build
 
-RUN apk upgrade --no-cache libcrypto3 libssl3 \
+RUN apk upgrade --no-cache \
   && apk add --no-cache make g++ python3
 
 COPY . /src
@@ -13,7 +13,7 @@ FROM public.ecr.aws/docker/library/node:24-alpine3.22
 
 WORKDIR /app
 
-RUN apk upgrade --no-cache libcrypto3 libssl3
+RUN apk upgrade --no-cache
 
 COPY --from=build --chown=node:node /src/node_modules node_modules
 COPY --from=build --chown=node:node /src/src src
